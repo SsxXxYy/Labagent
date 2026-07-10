@@ -1,0 +1,38 @@
+# 环境配置（含 API Key）
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# 数据 / 缓存（运行时生成）
+Chroma/
+Models/
+Memory/
+Script/dg800_text.txt
+
+# 设备库存（运行时自动生成）
+Script/devices_inventory.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 临时文件
+tmp_*
+*.tmp
