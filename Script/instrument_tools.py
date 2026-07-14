@@ -68,7 +68,22 @@ def _set_device_name(serial: str, name: str):
 
 
 # ── 设备清单持久化 ──
-_INVENTORY_FILE = _BASE / "devices_inventory.json"
+_DEVICES_DIR = _BASE / "devices"
+_INVENTORY_FILE = _DEVICES_DIR / "devices_inventory.json"
+
+
+# ── 单台设备状态文件（<serial>.json）──
+# ponytail: 扫到就建、已存在则跳过；初始 {}，专属工具后续往里填数据
+
+def _init_device_state(serial: str):
+    """确保 <serial>.json 存在。已存在跳过，否则写 {}。"""
+    f = _DEVICES_DIR / f"{serial}.json"
+    if f.exists():
+        return
+    try:
+        f.write_text("{}", encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _load_inventory() -> dict:
@@ -168,6 +183,8 @@ def list_instruments() -> str:
     try:
         scanned = _scan_devices()
         _save_inventory(_build_inventory(scanned))
+        for d in scanned:
+            _init_device_state(d["serial"])
         if not scanned:
             return "未发现仪器设备。请检查连接。"
         lines = [f"发现 {len(scanned)} 个设备："]

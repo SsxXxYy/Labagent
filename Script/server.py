@@ -144,13 +144,15 @@ def _apply_names(devices: list[dict]) -> list[dict]:
     for d in devices:
         addr = d.get("address", "")
         idn = d.get("idn", "")
-        if addr in by_addr:
-            d["serial"], d["displayName"] = by_addr[addr]
-        else:
+        # ponytail: 优先用调用方已给的 serial（离线设备也有），address 匹配退一回、idn 解析再退一回
+        sn = d.get("serial", "")
+        if not sn and addr in by_addr:
+            sn, _ = by_addr[addr]
+        if not sn:
             parts = [p.strip() for p in idn.split(",")]
             sn = parts[2] if len(parts) >= 3 else ""
-            d["serial"] = sn
-            d["displayName"] = inv.get(sn, {}).get("name", "")
+        d["serial"] = sn
+        d["displayName"] = inv.get(sn, {}).get("name", "")
     return devices
 
 
@@ -284,9 +286,8 @@ async def _handle_rename(data, ws):
         return
     _set_device_name(serial, name)
     devices = [
-        {"address": d.get("address", ""), "idn": d.get("idn", ""), "model": d.get("model", "")}
+        {"address": d.get("address", ""), "idn": d.get("idn", ""), "model": d.get("model", ""), "serial": sn}
         for sn, d in _load_inventory().items()
-        if d.get("address")
     ]
     if devices:
         await ws.send_json({"type": "instrument_state", "devices": _apply_names(devices)})

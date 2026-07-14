@@ -154,7 +154,7 @@ Chroma/                   ← Chroma 向量库（RAG 文档索引）
 Models/                   ← BGE 模型缓存
 Documents/                ← 知识库源文件（.txt/.md/.pdf 等）
 Script/
-└── devices_inventory.json ← 设备库存（serial-keyed: {serial: {model, address, idn, name}}）
+└── devices/devices_inventory.json ← 设备库存（serial-keyed: {serial: {model, address, idn, name}}）
 ```
 
 - **延迟加载**: Agent 和 RAG 工具均延迟加载，FastAPI 启动 <1s，health 端点立即可用。Agent 后台预热

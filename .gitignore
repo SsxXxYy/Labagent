@@ -22,7 +22,19 @@ Memory/
 Script/dg800_text.txt
 
 # 设备库存（运行时自动生成）
-Script/devices_inventory.json
+Script/devices/devices_inventory.json
+Script/devices/*.json
+
+# ASG24100 用户手册（根目录，不提交）
+ASG24100用户手册.pdf
+
+# ASG24100 仪器控制（脚本 + SDK 库 + 波形解析器）
+asg_init.py
+asg_waveform.py
+asg_free_wave.py
+asg_close.py
+asglib/
+asgparser/
 
 # IDE
 .vscode/
