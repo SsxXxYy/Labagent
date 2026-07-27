@@ -44,6 +44,75 @@ Documents/*.txt, *.md, *.pdf, ...  →  RecursiveCharacterTextSplitter  →  BGE
 - **增量索引**: 对 Agent 说"更新知识库"即可，只向量化新文件，跳过已索引的
 - **支持格式**: `.txt` `.md` `.json` `.csv`（内置）、`.pdf`（需 pypdf）、`.docx`（需 docx2txt）、`.html`（需 beautifulsoup4）
 
+## LangGraph 架构（改写中）
+
+Agent 已从 `create_react_agent` 迁移到显式 `StateGraph`。设计文档：[`LANGGRAPH_ARCHITECTURE.md`](LANGGRAPH_ARCHITECTURE.md)，改写清单：[`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md)，Server 三文件架构：[`SERVER_REWRITE.md`](SERVER_REWRITE.md)。
+
+### 当前图结构
+
+```
+主图（chat 模式）：
+START → chat_llm ──有工具调用──→ chatllm_tools → 回 chat_llm
+              │
+              └──没有工具调用──→ END
+
+设备子图（chat_llm 不直接连边，由 Command.goto 进入）：
+device_control（条件边节点，返回 Command.goto）
+              │
+              ├──goto=dev_llm──▶ dev_llm ──有工具调用──→ devllm_tools
+              │                      │                │
+              │                      │                ├──load_workflow_doc → 回 dev_llm
+              │                      │                └──submit_device_commands → 出 dev_llm
+              │                      │
+              │                      └──无工具调用──→ 回 device_control
+              ├──goto=script_exec──→ script_exec → instrument → 回 device_control
+              └──goto=instrument──→ instrument ──device_command=[]──→ 回 device_control
+```
+
+**LLM 实例**：一个 `llm` 实例，chat 和 dev_llm 共用，靠不同 messages 列表隔离上下文。
+
+**退出 devllm 子图**：`route_after_devllm_tools` 只看 `device_command` 有无——`submit_device_commands` 写了指令 → 出 dev_llm；`load_workflow_doc` 没写 → 回 dev_llm 继续决策。
+
+### AgentState 字段
+
+| 字段 | 类型 | Reducer | 用途 |
+|---|---|---|---|
+| `messages` | list | add_messages | 对话历史 |
+| `mode` | str | 覆盖 | `"chat"` \| `"workflow"` |
+| `workflow` | dict | 覆盖 | `{"md": "DG.md", "json": "config.json", "supplement": "备注"}` |
+| `device_command` | list | 覆盖 | `[{"address": "...", "command": "..."}]` |
+| `run` | str | 覆盖 | `"script"` \| `"llm"` \| `"idle"` |
+| `step_count` | int | 覆盖 | instrument 节点每执行一条 +1 |
+| `dev_context` | list | add_messages | workflow 级短记忆：单次 workflow 内累积，退出 workflow 时清空 |
+| `need_user` | bool | 覆盖 | human-in-the-loop 暂停标记 |
+
+### 进入 device_control
+
+看 `device_command` 有无：有 → 进 instrument，无 → 进 dev_llm
+
+### 文件结构（server 三文件）
+
+| 文件 | 职责 |
+|---|---|
+| `server.py` | FastAPI + WebSocket 端点，只按 `type` 分发 |
+| `chat_handler.py` | 调图 + 事件循环 + 累加 usage |
+| `push_handlers.py` | 所有 `ws.send_json` 出口 + 工具分流 |
+
+### `chat_llm` 节点分支逻辑
+
+| LLM 返回格式 | 处理 |
+|---|---|
+| 有 tool_calls | 追加 AIMessage 到 messages，路由到 chatllm_tools |
+| 普通文本 | 追加 AIMessage 到 messages，路由到 END |
+
+### 架构文档清单
+
+| 文件 | 内容 |
+|---|---|
+| [`LANGGRAPH_ARCHITECTURE.md`](LANGGRAPH_ARCHITECTURE.md) | 图总览、节点清单、边清单、State Schema、路由函数 — 完整设计 |
+| [`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md) | 改写清单：图编译 / chat_llm / chatllm_tools / 流式传输 / Server 架构 — 要改的代码 |
+| [`SERVER_REWRITE.md`](SERVER_REWRITE.md) | Server 三文件架构：端点 / 处理器 / 推送器 — 完整代码 + 改动边界 |
+
 ## VISA 仪器控制
 
 ```
@@ -123,6 +192,6 @@ DLL 调 parser 流程：
 
 ## 依赖
 
-**Python:** `langchain`、`langchain-deepseek`、`langchain-openai`、`langchain-anthropic`、`langgraph`、`langgraph-checkpoint-sqlite`、`python-dotenv`、`fastapi`、`uvicorn`、`langchain-chroma`、`chromadb`、`langchain-community`、`langchain-text-splitters`、`sentence-transformers`、`pyvisa`、`pyvisa-py`。
+**Python:** `langchain`、`langchain-deepseek`、`langchain-openai`、`langchain-anthropic`、`langgraph`（v1.2.9+，`Command` 从 `langgraph.types` 导入）、`langgraph-checkpoint-sqlite`、`python-dotenv`、`fastapi`、`uvicorn`、`langchain-chroma`、`chromadb`、`langchain-community`、`langchain-text-splitters`、`sentence-transformers`、`pyvisa`、`pyvisa-py`。
 
 **Node:** `react@18`、`react-dom@18`、`katex`、`react-markdown`、`remark-gfm`、`remark-math`、`rehype-katex`、`vite`、`tailwindcss@3`、`typescript`。
