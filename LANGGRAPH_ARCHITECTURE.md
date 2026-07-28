@@ -4,8 +4,9 @@
 
 ```
 主图（chat 模式）：
-START → chat_llm ──有工具调用──→ chatllm_tools → 回 chat_llm
-              │
+START → chat_llm ──有工具调用──→ chatllm_tools ──workflow 有内容──→ device_control
+              │                         │
+              │                         └──workflow 为空──→ 回 chat_llm
               └──没有工具调用──→ END
 
 设备子图（chat_llm 不直接连边，由 Command.goto 进入）：
@@ -61,9 +62,10 @@ llm.bind_tools(DEVLLM_TOOLS).invoke([SystemMessage(content=DEVLLM_PROMPT)] + sta
 | 从 → 到                | 类型   | 条件                            |
 |------------------------|--------|---------------------------------|
 | START → chat_llm       | 固定   | —                               |
-| chat_llm → chatllm_tools | 条件 | LLM 有 tool_calls               |
-| chat_llm → END         | 条件   | LLM 没有 tool_calls             |
-| chatllm_tools → chat_llm | 固定 | —                               |
+| chat_llm → chatllm_tools | 条件 | `tools_condition`：LLM 有 tool_calls |
+| chat_llm → END         | 条件   | `tools_condition`：LLM 没有 tool_calls |
+| chatllm_tools → device_control | 条件 | `route_after_chatllm_tools`：`workflow.md` 或 `workflow.json` 有内容 |
+| chatllm_tools → chat_llm | 条件 | `route_after_chatllm_tools`：workflow 为空 → 回 LLM 继续 |
 
 | device_control → dev_llm | **Command.goto** | 节点返回 `Command(goto="dev_llm")` |
 | device_control → script_exec | **Command.goto** | 节点返回 `Command(goto="script_exec")` |

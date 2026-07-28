@@ -73,12 +73,15 @@ def create_lab_agent(model_name: str = "deepseek-chat"):
     graph.add_node("instrument", instrument)
 
     graph.add_edge(START, "chat_llm")
-    graph.add_edge("chatllm_tools", "chat_llm")                     # 固定：工具结果回传 LLM
     graph.add_edge("instrument", "device_control")                  # 固定：硬件跑完回路由
 
-    graph.add_conditional_edges("chat_llm", route_after_chat_llm, {
+    graph.add_conditional_edges("chat_llm", tools_condition, {
         "tools": "chatllm_tools",
-        "end": END,
+        END: END,
+    })
+    graph.add_conditional_edges("chatllm_tools", route_after_chatllm_tools, {
+        "device_control": "device_control",                          # workflow 有内容 → 进设备子图
+        "chat_llm": "chat_llm",                                      # 普通工具 → 回 LLM 继续
     })
     graph.add_conditional_edges("dev_llm", tools_condition, {
         "tools": "devllm_tools",
@@ -96,25 +99,18 @@ def create_lab_agent(model_name: str = "deepseek-chat"):
 
 ---
 
-## 3. `chat_llm` 节点 + `route_after_chat_llm`
+## 3. `chat_llm` 节点
 
 ```python
+from langgraph.prebuilt import tools_condition
+
 def chat_llm(state: AgentState):
     messages = [SystemMessage(content=_SYSTEM_PROMPT)] + state["messages"]
     response = llm.invoke(messages)  # 一个实例，靠 messages 隔离上下文
     return {"messages": [response]}
-
-def route_after_chat_llm(state: AgentState):
-    """chat_llm 后的两路分支：有工具调用 → chatllm_tools；无 → END。"""
-    last = state["messages"][-1]
-    tool_calls = getattr(last, "tool_calls", None) or []
-
-    if tool_calls:
-        return "tools"
-    return "end"
 ```
 
-**ponytail**: `chat_llm` 只做"调 LLM → 追加 AIMessage"，纯聊天。`DeviceCommand` 解析逻辑已删除——chat_llm 不连 device_control，解析出 mode/workflow/device_command 也没人消费。设备子图由工具返回的字典更新 state 后路由进入。
+**ponytail**: `chat_llm` 只做"调 LLM → 追加 AIMessage"，纯聊天。`DeviceCommand` 解析逻辑已删除——chat_llm 不连 device_control，解析出 mode/workflow/device_command 也没人消费。设备子图由工具返回的字典更新 state 后路由进入。边用内置 `tools_condition`（有 tool_calls → chatllm_tools，无 → END），不写自定义路由函数。
 
 ### `load_workflow` 工具（chat_llm 可调用）
 
@@ -138,6 +134,19 @@ def load_workflow(mode: str, md_files: str, json_files: str = "", supplement: st
 ```
 
 **ponytail**: chat_llm 可调的 workflow 入口工具。LLM 判断用户要跑设备流程时显式调用，传模式名 + 文件名，返回字典更新 state。`workflow` 字典只存文件名——文件内容加载由 devllm 子图的 `load_workflow_doc` 工具按需做。`chat_llm` 节点本身不连 device_control，工具只改状态，路由由 `route_after_chatllm_tools` 按 state 判断。
+
+### `route_after_chatllm_tools` 路由
+
+```python
+def route_after_chatllm_tools(state: AgentState):
+    """chatllm_tools 后的两路分支：workflow 有内容 → device_control；否则 → 回 chat_llm。"""
+    wf = state.get("workflow") or {}
+    if wf.get("md") or wf.get("json"):
+        return "device_control"
+    return "chat_llm"
+```
+
+**ponytail**: 工具执行完看 state 里 `workflow` 是否有内容。`load_workflow` 工具写了 `workflow.md`/`.json` → 进设备子图；普通工具（set_theme 等）没写 workflow → 回 chat_llm 继续对话。
 
 ---
 
