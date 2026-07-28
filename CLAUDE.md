@@ -52,26 +52,31 @@ Agent 已从 `create_react_agent` 迁移到显式 `StateGraph`。设计文档：
 
 ```
 主图（chat 模式）：
-START → chat_llm ──有工具调用──→ chatllm_tools → 回 chat_llm
-              │
+START → chat_llm ──有工具调用──→ chatllm_tools ──workflow 有内容──→ device_control
+              │                         │
+              │                         └──workflow 为空──→ 回 chat_llm
               └──没有工具调用──→ END
 
-设备子图（chat_llm 不直接连边，由 Command.goto 进入）：
+设备子图（chat_llm 不直接连边，由工具返回值路由进入）：
 device_control（条件边节点，返回 Command.goto）
               │
-              ├──goto=dev_llm──▶ dev_llm ──有工具调用──→ devllm_tools
+              ├──goto=instrument──→ instrument ──执行完 device_command=[]──→ 回 device_control
+              │
+              ├──goto=dev_llm──→ dev_llm ──有工具调用──→ devllm_tools
               │                      │                │
               │                      │                ├──load_workflow_doc → 回 dev_llm
               │                      │                └──submit_device_commands → 出 dev_llm
               │                      │
               │                      └──无工具调用──→ 回 device_control
-              ├──goto=script_exec──→ script_exec → instrument → 回 device_control
-              └──goto=instrument──→ instrument ──device_command=[]──→ 回 device_control
+              │
+              └──goto=chat_llm──→ 退出设备子图（追加"操作已完成"提示）
 ```
 
 **LLM 实例**：一个 `llm` 实例，chat 和 dev_llm 共用，靠不同 messages 列表隔离上下文。
 
 **退出 devllm 子图**：`route_after_devllm_tools` 只看 `device_command` 有无——`submit_device_commands` 写了指令 → 出 dev_llm；`load_workflow_doc` 没写 → 回 dev_llm 继续决策。
+
+**退出到 chat**：`device_control` 看 `run` 字段——`run="llm"` 进 dev_llm，其他（idle/script/空）回 chat_llm 并追加 AIMessage("操作已完成")。
 
 ### AgentState 字段
 
@@ -81,14 +86,15 @@ device_control（条件边节点，返回 Command.goto）
 | `mode` | str | 覆盖 | `"chat"` \| `"workflow"` |
 | `workflow` | dict | 覆盖 | `{"md": "DG.md", "json": "config.json", "supplement": "备注"}` |
 | `device_command` | list | 覆盖 | `[{"address": "...", "command": "..."}]` |
-| `run` | str | 覆盖 | `"script"` \| `"llm"` \| `"idle"` |
+| `run` | str | 覆盖 | `"script"` \| `"llm"` \| `"idle"` — device_control 判断下一步 |
 | `step_count` | int | 覆盖 | instrument 节点每执行一条 +1 |
-| `dev_context` | list | add_messages | workflow 级短记忆：单次 workflow 内累积，退出 workflow 时清空 |
 | `need_user` | bool | 覆盖 | human-in-the-loop 暂停标记 |
 
 ### 进入 device_control
 
-看 `device_command` 有无：有 → 进 instrument，无 → 进 dev_llm
+1. `device_command` 有内容 → `instrument`（送硬件执行）
+2. 无指令 + `run="llm"` → `dev_llm`（LLM 决策）
+3. 无指令 + 其他（idle/script/空）→ 回 `chat_llm`（退出设备子图）
 
 ### 文件结构（server 三文件）
 
@@ -105,12 +111,27 @@ device_control（条件边节点，返回 Command.goto）
 | 有 tool_calls | 追加 AIMessage 到 messages，路由到 chatllm_tools |
 | 普通文本 | 追加 AIMessage 到 messages，路由到 END |
 
+### `chatllm_tools` → 下游路由（`route_after_chatllm_tools`）
+
+| 条件 | 去哪 |
+|---|---|
+| `workflow.md` 或 `workflow.json` 或 `supplement` 有值 | `device_control`（进设备子图） |
+| workflow 为空 | 回 `chat_llm`（继续对话） |
+
+### `device_control` 节点路由
+
+| 条件 | 去哪 |
+|---|---|
+| `device_command` 有内容 | `instrument`（送硬件执行） |
+| 无指令 + `run="llm"` | `dev_llm`（LLM 子 agent 决策） |
+| 无指令 + 其他（idle/script/空） | 回 `chat_llm`（退出设备子图，追加"操作已完成"） |
+
 ### 架构文档清单
 
 | 文件 | 内容 |
 |---|---|
 | [`LANGGRAPH_ARCHITECTURE.md`](LANGGRAPH_ARCHITECTURE.md) | 图总览、节点清单、边清单、State Schema、路由函数 — 完整设计 |
-| [`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md) | 改写清单：图编译 / chat_llm / chatllm_tools / 流式传输 / Server 架构 — 要改的代码 |
+| [`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md) | 改写清单：图编译 / chat_llm / chatllm_tools / load_workflow 工具 / device_control 路由 / 流式传输 / Server 架构 — 要改的代码 |
 | [`SERVER_REWRITE.md`](SERVER_REWRITE.md) | Server 三文件架构：端点 / 处理器 / 推送器 — 完整代码 + 改动边界 |
 
 ## VISA 仪器控制
