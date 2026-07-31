@@ -1,15 +1,15 @@
 # CLAUDE.md
 
-LabAgent — LangChain Agent + React 前端，通过 WebSocket 通信。
+LabAgent — LangGraph Agent + React 前端，通过 WebSocket 通信，协议层统一数据格式。
 
 ```
-浏览器 (React + Vite, :5173) ──WebSocket──▶ FastAPI (:8000) ──▶ LangChain Agent
+浏览器 (React + Vite, :5173) ──WebSocket──▶ FastAPI (:8000) ──▶ 协议层 ──▶ LangGraph Agent
 ```
 
-- **后端**：[`Script/CLAUDE.md`](Script/CLAUDE.md) — 工具、模型切换、对话记忆、天气 API
+- **后端**：[`Script/CLAUDE.md`](Script/CLAUDE.md) — StateGraph 图、工具、协议层、模型切换
 - **前端**：[`WebUI/CLAUDE.md`](WebUI/CLAUDE.md) — 组件、叠加层、Markdown 渲染、天气渐变系统
 - **`.env`**: `LLM_PROVIDER`、`DEEPSEEK_API_KEY`、`LONGCAT_API_KEY`、`LONGCAT_BASE_URL`、`LONGCAT_MODEL`、`AMAP_API_KEY`、`VISA_BACKEND`
-- **`Script/devices/devices_inventory.json`**: 设备库存，结构 `{serial: {model, address, idn, name}}`。由 `list_instruments` 工具自动生成/更新。**name 字段始终存在**，未命名时值为 `""`（key 不删除）
+- **`Script/devices/devices_inventory.json`**: 设备库存，结构 `{serial: {model, address, idn, name}}`。由 `get_connected_devices` 工具自动生成/更新。
 
 ## 启动
 
@@ -21,62 +21,36 @@ cd WebUI && npm run dev        # 仅前端
 
 ## 模型切换
 
-`.env` 中 `LLM_PROVIDER=deepseek|longcat`。详见 `Script/CLAUDE.md`。
+`.env` 中 `LLM_PROVIDER=deepseek|longcat`。
 
-## 网络搜索
+| 值 | 后端 | LangChain 类 | 环境变量 |
+|-----|------|-------------|---------|
+| `deepseek`（默认） | DeepSeek | `ChatDeepSeek` | `DEEPSEEK_API_KEY` |
+| `longcat` | LongCat | `ChatOpenAI`（OpenAI 兼容格式，base_url 指向 `/openai` 端点） | `LONGCAT_API_KEY`、`LONGCAT_BASE_URL`、`LONGCAT_MODEL`（默认 `LongCat-2.0`） |
 
-```bash
-agent-reach doctor --json       # 检查可用后端
-curl -s "https://r.jina.ai/URL" # 读取网页为 markdown
-```
-触发：调用 `Skill` 工具，skill 名 `agent-reach`。
+## LangGraph 架构
 
-## RAG 文档检索
-
-```
-Documents/*.txt, *.md, *.pdf, ...  →  RecursiveCharacterTextSplitter  →  BGE-small-zh  →  Chroma
-（用户放文件）                           （1000 字/块）                     （本地 CPU）       Chroma/
-```
-
-- **Embedding**: `BAAI/bge-small-zh-v1.5`，本地运行，零 API 费用。模型缓存到 `Models/`
-- **懒加载**: `rag_tools` 在 Agent 首次调用 `search_documents` 时导入，不拖 server 启动。Agent 本身也延迟加载（后台预热），health 端点 <1s 就绪
-- **持久化**: `Chroma/` + `Memory/conversations.db` 落盘，重启不丢失
-- **增量索引**: 对 Agent 说"更新知识库"即可，只向量化新文件，跳过已索引的
-- **支持格式**: `.txt` `.md` `.json` `.csv`（内置）、`.pdf`（需 pypdf）、`.docx`（需 docx2txt）、`.html`（需 beautifulsoup4）
-
-## LangGraph 架构（改写中）
-
-Agent 已从 `create_react_agent` 迁移到显式 `StateGraph`。设计文档：[`LANGGRAPH_ARCHITECTURE.md`](LANGGRAPH_ARCHITECTURE.md)，改写清单：[`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md)，Server 三文件架构：[`SERVER_REWRITE.md`](SERVER_REWRITE.md)。
+Agent 使用显式 `StateGraph`。
 
 ### 当前图结构
 
 ```
-主图（chat 模式）：
-START → chat_llm ──有工具调用──→ chatllm_tools ──workflow 有内容──→ device_control
-              │                         │
-              │                         └──workflow 为空──→ 回 chat_llm
-              └──没有工具调用──→ END
-
-设备子图（chat_llm 不直接连边，由工具返回值路由进入）：
-device_control（条件边节点，返回 Command.goto）
-              │
-              ├──goto=instrument──→ instrument ──执行完 device_command=[]──→ 回 device_control
-              │
-              ├──goto=dev_llm──→ dev_llm ──有工具调用──→ devllm_tools
-              │                      │                │
-              │                      │                ├──load_workflow_doc → 回 dev_llm
-              │                      │                └──submit_device_commands → 出 dev_llm
-              │                      │
-              │                      └──无工具调用──→ 回 device_control
-              │
-              └──goto=chat_llm──→ 退出设备子图（追加"操作已完成"提示）
+START → router ──route_after_router──┬→ chat_llm ──tools_condition──→ chatllm_tools ──→ chat_llm
+                                     │         └──END→ router
+                                     ├→ dev ──route_dev──┬→ instrument → dev
+                                     │                   ├→ dev_llm ──tools_condition──┬→ dev_tools → dev_llm
+                                     │                   │     (messages_key=dev_context)│   └→ dev
+                                     │                   └→ END
+                                     └→ END
 ```
 
+**route_after_router**：`mode == "workflow"` → dev / 最后消息是 HumanMessage → chat_llm / 其他 → END
+
+**route_dev**：`device_command` 有内容 → instrument / `run == "llm"` → dev_llm / 其他 → END
+
+**tools_condition (dev)**：`dev_context` 最后消息有 tool_calls → dev_tools / 其他 → dev
+
 **LLM 实例**：一个 `llm` 实例，chat 和 dev_llm 共用，靠不同 messages 列表隔离上下文。
-
-**退出 devllm 子图**：`route_after_devllm_tools` 只看 `device_command` 有无——`submit_device_commands` 写了指令 → 出 dev_llm；`load_workflow_doc` 没写 → 回 dev_llm 继续决策。
-
-**退出到 chat**：`device_control` 看 `run` 字段——`run="llm"` 进 dev_llm，其他（idle/script/空）回 chat_llm 并追加 AIMessage("操作已完成")。
 
 ### AgentState 字段
 
@@ -84,135 +58,178 @@ device_control（条件边节点，返回 Command.goto）
 |---|---|---|---|
 | `messages` | list | add_messages | 对话历史 |
 | `mode` | str | 覆盖 | `"chat"` \| `"workflow"` |
-| `workflow` | dict | 覆盖 | `{"md": "DG.md", "json": "config.json", "supplement": "备注"}` |
+| `workflow` | dict | 覆盖 | `{"md": "xxx.md", "json": "xxx.json", "supplement": ""}` |
 | `device_command` | list | 覆盖 | `[{"address": "...", "command": "..."}]` |
-| `run` | str | 覆盖 | `"script"` \| `"llm"` \| `"idle"` — device_control 判断下一步 |
+| `run` | str | 覆盖 | `"script"` \| `"llm"` \| `"idle"` |
 | `step_count` | int | 覆盖 | instrument 节点每执行一条 +1 |
+| `dev_context` | list | add_messages | workflow 级短记忆，退出 workflow 时清空 |
 | `need_user` | bool | 覆盖 | human-in-the-loop 暂停标记 |
 
-### 进入 device_control
-
-1. `device_command` 有内容 → `instrument`（送硬件执行）
-2. 无指令 + `run="llm"` → `dev_llm`（LLM 决策）
-3. 无指令 + 其他（idle/script/空）→ 回 `chat_llm`（退出设备子图）
-
-### 文件结构（server 三文件）
+### 文件结构
 
 | 文件 | 职责 |
 |---|---|
-| `server.py` | FastAPI + WebSocket 端点，只按 `type` 分发 |
-| `chat_handler.py` | 调图 + 事件循环 + 累加 usage |
-| `push_handlers.py` | 所有 `ws.send_json` 出口 + 工具分流 |
+| `agent.py` | StateGraph 图编译 + 节点 + 工具 + LLM 工厂 |
+| `protocol.py` | 协议层：原始 event → 统一事件（token/tool/done/error） |
+| `server.py` | FastAPI + WebSocket 端点，收发转发 |
 
-### `chat_llm` 节点分支逻辑
+### 协议层
 
-| LLM 返回格式 | 处理 |
-|---|---|
-| 有 tool_calls | 追加 AIMessage 到 messages，路由到 chatllm_tools |
-| 普通文本 | 追加 AIMessage 到 messages，路由到 END |
+协议层统一前后端数据格式，使用 `stream_mode="messages"` 流式输出所有消息。
 
-### `chatllm_tools` → 下游路由（`route_after_chatllm_tools`）
+**前端 → 后端**：
+```json
+{"type": "chat", "content": "用户输入", "session_id": "xxx"}
+{"type": "clear"}
+```
 
-| 条件 | 去哪 |
-|---|---|
-| `workflow.md` 或 `workflow.json` 或 `supplement` 有值 | `device_control`（进设备子图） |
-| workflow 为空 | 回 `chat_llm`（继续对话） |
+**后端 → 前端**：
+```json
+{"type": "token", "content": "文本碎片"}
+{"type": "done"}
+{"type": "error", "message": "错误信息"}
+```
 
-### `device_control` 节点路由
+**核心代码**：
+```python
+async for msg, metadata in agent.astream(input_data, config=config, stream_mode="messages"):
+    text = _extract_text(msg.content)
+    if text:
+        yield make_token(text)
+```
 
-| 条件 | 去哪 |
-|---|---|
-| `device_command` 有内容 | `instrument`（送硬件执行） |
-| 无指令 + `run="llm"` | `dev_llm`（LLM 子 agent 决策） |
-| 无指令 + 其他（idle/script/空） | 回 `chat_llm`（退出设备子图，追加"操作已完成"） |
+## 对话记忆
 
-### 架构文档清单
+当前使用 `MemorySaver`（内存）：
 
-| 文件 | 内容 |
-|---|---|
-| [`LANGGRAPH_ARCHITECTURE.md`](LANGGRAPH_ARCHITECTURE.md) | 图总览、节点清单、边清单、State Schema、路由函数 — 完整设计 |
-| [`LANGGRAPH_REWRITE.md`](LANGGRAPH_REWRITE.md) | 改写清单：图编译 / chat_llm / chatllm_tools / load_workflow 工具 / device_control 路由 / 流式传输 / Server 架构 — 要改的代码 |
-| [`SERVER_REWRITE.md`](SERVER_REWRITE.md) | Server 三文件架构：端点 / 处理器 / 推送器 — 完整代码 + 改动边界 |
+| 特点 | 说明 |
+|------|------|
+| 存储位置 | 内存（RAM） |
+| 重启后 | 丢失所有对话 |
+| 多客户端共享 | 同一个 agent 实例 |
+| 适用场景 | 开发测试 |
+
+**会话隔离**：每个 WebSocket 连接独立 `session_id`（`uuid`）→ `thread_id`。
 
 ## VISA 仪器控制
 
 ```
-用户对话 → Agent → instrument_tools → pyvisa → 仪器设备
-                                         │
-            devices_inventory.json (设备库存 + 持久化命名)
+用户对话 → Agent → protocol.py → pyvisa → 仪器设备
 ```
 
 - **后端**: `pyvisa` + `pyvisa-py`（纯 Python，无 NI-VISA 依赖）。`VISA_BACKEND=py|nivisa`
-- **工具**: `list_instruments` 枚举设备、`query_instrument`/`write_instrument`/`read_instrument` SCPI 通信、`get_waveform_state` 读取波形发生器通道（返回 JSON）
-- **inventory 系统**: `Script/devices/devices_inventory.json` 结构 `{serial: {model, address, idn, name}}`，serial 为 key
-  - `list_instruments` → `_scan_devices()` VISA 枚举 → `_build_inventory()` 合并旧命名 → `_save_inventory()` 落盘
-  - 离线设备保留命名骨架（model/name），address/idn 清空；再次上线后自动回填
-  - `_resolve_device()` 按 serial 精确查 key，或按 name/address/model 前缀模糊匹配
-  - `_set_device_name(serial, name)` 按 serial 直接定位写 name（空串保留 key，不删除）
-- **前端**: 右侧设备面板，**仅波形发生器**（通过 idn+address 关键词匹配）显示为可拖动卡片。header 显示名：`displayName || model || idn`（重命名名 → 型号 → idn 回退），型号不可作为重命名。CH1/CH2 通道数据（频率/幅度/偏移/波形/输出状态）。通过 WebSocket `instrument_rename` 重命名
-- **server.py** 推 `instrument_state` 时机：`list_instruments` / `get_waveform_state` 工具后、`instrument_rename` 处理后。推送含 `{address, idn, model, serial}`，前端据此渲染。`ws_endpoint` 已拆分为 `_handle_chat` / `_handle_rename` / `_dispatch_tool` + `_on_xxx` 推送函数
+- **工具**: `get_connected_devices` 枚举设备、`load_workflow` 加载工作流、`load_workflow_indices` 加载工作流索引、`load_workflow_doc` 加载文档、`load_all_doc_indices` 加载文档索引、`read_doc_lines` 读取文档片段、`submit_device_commands` 提交指令、`output_summary` 输出摘要、`finish_workflow` 结束工作流、`instrument` 执行 SCPI 通信
 
-## ASG24100 数字延迟脉冲发生器
+## LangGraph Studio（图形化调试）
 
-独立于 VISA 的 **Python SDK 仪器**（非 SCPI/pyvisa）。厂商：**国仪量子（合肥）技术有限公司（CIQtek）**，官网 ciqtek.com。**不是普源精电（RIGOL）**。
-
-### SDK 结构
-
-```
-D:\PyProject\PythonSDK\              ← 原始 SDK（厂商提供）
-  asglib/                            ← ctypes 封装 DLL + 函数定义
-    asglib.py                        ← 全部 API 实现（CDLL 调 C++ DLL）
-    x64/ASG24100_SDK_x64.dll         ← 64 位 SDK 动态库
-    Win32/ASG24100_SDK_Win32.dll     ← 32 位
-  asgparser/                         ← 波形脚本解析器
-    script-main.exe                  ← 波形代码→机器码的解析执行器
-    copy_to_appdata.bat              ← 部署 parser 到 %APPDATA%\asg24100parser\
-  test.py                            ← 官方调用示例（separateTest / continuousSquareWaveTest / freeSquareWaveTest）
+启动命令：
+```bash
+PYTHONUTF8=1 python -c "from langgraph_cli.cli import cli; cli()" dev --port 2024
 ```
 
-- `脚本` 和 `asglib/` + `asgparser/` **必须同目录**（DLL 内部通过 AppData 路径调 parser，脚本目录决定 DLL 加载路径）。
-- 已复制 `asglib/` + `asgparser/` 到项目根 `D:\PyProject\Labagent\`，可用 `asg_init.py` / `asg_waveform.py` / `asg_free_wave.py` 直接引用。
+或在 PowerShell：
+```powershell
+$env:PYTHONUTF8=1
+langgraph dev --port 2024
+```
 
-### 波形解析器部署
+访问：
+- Studio UI: https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024
+- API: http://127.0.0.1:2024
+- API Docs: http://127.0.0.1:2024/docs
 
-DLL 调 parser 流程：
-1. DLL 把波形代码写成 JSON → `%APPDATA%\asg24100parser\asgscript`
-2. DLL spawn `script-main.exe`，等其执行完毕
-3. DLL 读 `%APPDATA%\asg24100parser\asg_parse_temp_value` 拿解析结果
+**注意**：
+- 需要 Docker Desktop 运行中
+- 需要 LangSmith 账号（smith.langchain.com）
+- `.env` 不能有中文注释（GBK 编码问题）
+- 必须设 `PYTHONUTF8=1`
 
-**首次使用**必须先跑 `asgparser/copy_to_appdata.bat`（以当前用户写 AppData），否则报 **-307 "Waveform analysis failed"**。已部署后仍报 -307 / **-993 "Operation Timeout"** 属 SDK/设备环境问题（session 残留、设备 busy、ARP 未就绪），非代码错误。
+配置文件 `langgraph.json`：
+```json
+{
+  "dependencies": ["./Script"],
+  "graphs": {
+    "labagent": "./Script/agent.py:get_agent"
+  },
+  "env": ".env"
+}
+```
 
-### 关键经验
+## LangGraph 开发注意事项
 
-- **设备号格式**：`"ASG24100" + 设备编号`（如 `"ASG241002324070090"`），编号由 `ASG_GetDevicesList` 返回的 `asgDev_id` 字段提供。
-- **`ASG_Init()` 后必须 `time.sleep(3)`**：ARP 搜索 2s/轮，立刻调 `GetDevicesList` 会返回空。
-- **设备 ID 不是连上了**：`GetDevicesList` 只返回设备清单，必须调 `ASG_ConnectDevice(devName, localIP, localMAC)` 建立会话。
-- **两种波形模式**：
-  - 连续方波（`CompileMode=0`）：直接配通道 `Cycle`/`HighlevelDuration`/`Delay`/`SlightDelay` → `PlaybackState=1` 输出。**稳定可靠**。
-  - 自由方波（`CompileMode=1`）：`Seq_Gen`/`Square_Gen`/`ASG_SEQ` 脚本描述波形 → `ASG_DownloadWaveformCode` 下载 → 播放。需 parser 参与，偶尔超时。
-- **test.py 几个错**（遇到时注意）：
-  - `freeSquareWaveTest` 设了 `CompileMode=0`（应是 1）
-  - `TriggerSwitch` 注释写反 —— **实际测试结论：0=内部触发，1=外部触发**（手册和 test.py 注释都写反了）
-  - `ChildCard1/OutputLevel` 重复设置两次（应该是 ChildCard2 的拷贝遗漏）
+### 工具返回 Command 的规则
 
-### 脚本清单（项目根目录）
+当工具返回 `Command(update={...})` 时，LangGraph **要求** `update` 中包含 `messages` 字段（一个与 `tool_call_id` 匹配的 `ToolMessage`），否则会报错：
 
-| 文件 | 功能 |
-|------|------|
-| `asg_init.py` | 初始化 SDK → 搜索 → 连接 → 返回设备号 |
-| `asg_waveform.py` | 连续方波：通道 1 输出指定频宽方波 |
-| `asg_free_wave.py` | 自由方波：Seq_Gen 脚本自定义序列 |
+> Expected to have a matching ToolMessage in Command.update for tool 'xxx', got: []
 
-### 文档
+正确写法：
+```python
+from typing import Annotated
+from langchain_core.tools import tool, InjectedToolCallId
+from langchain_core.messages import ToolMessage
+from langgraph.types import Command
 
-| 文件 | 内容 |
-|------|------|
-| `Documents/ASG24100.md` | ASG24100 全指令参考（序列编辑 + Python SDK + 参数指令表），从用户手册提取 |
-| `Documents/DG.md` | DG800/900 系列编程指南（SCPI 指令参考） |
-| `ASG24100用户手册.pdf` | 原始手册（67 页，根目录，未提交 git） |
+@tool
+def my_tool(arg: str, tool_call_id: Annotated[str, InjectedToolCallId] = "") -> Command:
+    return Command(update={
+        "messages": [ToolMessage(content="完成", tool_call_id=tool_call_id)],
+        # 其他 state 字段...
+    })
+```
+
+要点：
+- `InjectedToolCallId` 从 `langchain_core.tools` 导入（不是 `langgraph.helpers`）
+- `tool_call_id` 参数由 LangGraph 自动注入，LLM 不可见
+- `Command.update["messages"]` 中的 `ToolMessage.tool_call_id` 必须与调用的 `tool_call_id` 一致
+
+### Windows GBK 编码问题
+
+`langgraph_api` 在 Windows 上用系统默认编码（GBK）读取 `openapi.json`（UTF-8），会导致启动失败：
+```
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x94 in position 1660
+```
+
+**临时修复**（langgraph 更新后需重新应用）：
+文件：`D:\Software\Python\Lib\site-packages\langgraph_api\validation.py` 第 13 行
+```python
+# 修改前
+with open(pathlib.Path(__file__).parent.parent / "openapi.json") as f:
+# 修改后
+with open(pathlib.Path(__file__).parent.parent / "openapi.json", encoding="utf-8") as f:
+```
+
+### ToolNode + messages_key
+
+LangGraph 1.2.9 的 `ToolNode` 支持 `messages_key` 参数，可读写任意消息字段，同时正确处理 `Command` 中的多字段更新。
+
+**当前实现**：
+```python
+chatllm_tools = ToolNode(CHAT_TOOLS)
+dev_tools = ToolNode(DEVLLM_TOOLS, messages_key="dev_context")
+```
+
+**条件边**：
+```python
+from functools import partial
+from langgraph.prebuilt import tools_condition
+
+graph.add_conditional_edges("chat_llm", tools_condition, {"tools": "chatllm_tools", END: "router"})
+graph.add_conditional_edges("dev_llm", partial(tools_condition, messages_key="dev_context"), {"tools": "dev_tools", END: "dev"})
+```
+
+`tools_condition` 支持 `messages_key` 参数，可检查非 `messages` 字段。返回 `"tools"` 时有工具调用，`"__end__"` 时无工具调用。
+
+### LangGraph Studio 热重新加载
+
+Windows 上 `langgraph dev` 的文件监视（watchfiles）可能不稳定，多次修改后不会触发 reload。
+
+**症状**：修改 `agent.py` 后日志无 `WatchFiles detected changes in 'Script\agent.py'. Reloading...`
+
+**解决**：直接重启服务器（kill 进程后重新 `langgraph dev`）。
 
 ## 依赖
 
-**Python:** `langchain`、`langchain-deepseek`、`langchain-openai`、`langchain-anthropic`、`langgraph`（v1.2.9+，`Command` 从 `langgraph.types` 导入）、`langgraph-checkpoint-sqlite`、`python-dotenv`、`fastapi`、`uvicorn`、`langchain-chroma`、`chromadb`、`langchain-community`、`langchain-text-splitters`、`sentence-transformers`、`pyvisa`、`pyvisa-py`。
+**Python:** `langchain`、`langchain-deepseek`、`langchain-openai`、`langgraph`、`python-dotenv`、`fastapi`、`uvicorn`、`pyvisa`、`pyvisa-py`。
 
 **Node:** `react@18`、`react-dom@18`、`katex`、`react-markdown`、`remark-gfm`、`remark-math`、`rehype-katex`、`vite`、`tailwindcss@3`、`typescript`。
